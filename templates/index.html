@@ -216,6 +216,29 @@
         .badge-rolled_back { background: rgba(248, 81, 73, 0.22); color: #ff7b72; border: 1px solid rgba(248, 81, 73, 0.5); }
         .badge-pending { background: rgba(210, 153, 34, 0.15); color: #e3b341; border: 1px solid rgba(210, 153, 34, 0.4); }
         .badge-skipped { background: rgba(139, 148, 158, 0.22); color: #c9d1d9; border: 1px solid rgba(139, 148, 158, 0.45); }
+        .status-cell-wrap {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .btn-file-cancel {
+            padding: 2px 6px;
+            min-width: 24px;
+            min-height: 24px;
+            justify-content: center;
+            font-size: 11px;
+            font-weight: 700;
+            line-height: 1;
+            border-radius: 4px;
+            background: rgba(248, 81, 73, 0.14);
+            border: 1px solid rgba(248, 81, 73, 0.45);
+            color: #ff7b72;
+        }
+        .btn-file-cancel:hover {
+            background: rgba(248, 81, 73, 0.3);
+            border-color: var(--danger);
+            color: #fff;
+        }
         .badge-pull { background: rgba(47, 129, 247, 0.16); color: #79c0ff; border: 1px solid rgba(47, 129, 247, 0.4); font-size: 9.5px; padding: 1px 5px; border-radius: 4px; font-weight: 700; }
         .badge-push { background: rgba(163, 113, 247, 0.18); color: #d2a8ff; border: 1px solid rgba(163, 113, 247, 0.45); font-size: 9.5px; padding: 1px 5px; border-radius: 4px; font-weight: 700; }
         .badge-locked { background: rgba(210, 153, 34, 0.18); color: #e3b341; border: 1px solid rgba(210, 153, 34, 0.45); font-size: 10.5px; padding: 2px 7px; border-radius: 4px; font-weight: 600; }
@@ -1879,6 +1902,39 @@
         </div>
     </div>
 
+    <!-- SINGLE FILE CANCEL WARNING MODAL -->
+    <div class="connect-overlay" id="file-cancel-overlay" style="z-index: 1250;">
+        <div class="connect-card" style="max-width: 520px;">
+            <div class="connect-card-header">
+                <div>
+                    <h1>⚠️ Cancel This File?</h1>
+                    <p>This will stop transferring only this file and delete its incomplete partial data. All other files in this session will continue normally.</p>
+                </div>
+                <button onclick="closeFileCancelModal()" aria-label="Close cancel warning">✕</button>
+            </div>
+            <div class="connect-card-body">
+                <div class="conflict-file-card" style="border-color: rgba(248, 81, 73, 0.45);">
+                    <div class="conflict-field">
+                        <span class="conflict-field-label">File Name</span>
+                        <span class="conflict-field-val" id="fc-file-name">—</span>
+                    </div>
+                    <div class="conflict-field">
+                        <span class="conflict-field-label">Relative Path</span>
+                        <span class="conflict-field-val" id="fc-rel-path">—</span>
+                    </div>
+                    <div class="conflict-field">
+                        <span class="conflict-field-label">Size & Progress</span>
+                        <span class="conflict-field-val" id="fc-size-chunks">—</span>
+                    </div>
+                </div>
+                <div style="display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap;">
+                    <button onclick="closeFileCancelModal()" style="min-height:40px;">Keep Transferring</button>
+                    <button class="btn-rollback" onclick="confirmSingleFileCancel()" style="min-height:40px; font-weight:600;">✖ Yes, Cancel File</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script>
         const panelState = {
             remote: { currentPath: '', parentPath: '', initialized: false },
@@ -2297,10 +2353,14 @@
                 document.getElementById('sd-page-prev').disabled = (sessionFilesPage <= 1);
                 document.getElementById('sd-page-next').disabled = (sessionFilesPage >= sessionFilesTotalPages);
 
+                currentSessionFilesById = {};
+                const canCancelSessionFiles = ['active', 'paused', 'interrupted'].includes((s.status || '').toLowerCase());
+
                 if (files.length === 0) {
                     tbody.innerHTML = '<div class="empty-state-box">No matching files recorded for this session.</div>';
                 } else {
                     tbody.innerHTML = files.map(f => {
+                        currentSessionFilesById[f.id] = f;
                         const isDirEntry = (f.relative_path || '').endsWith('/');
                         const displayName = isDirEntry
                             ? (f.relative_path.replace(/\/$/, '').split('/').pop() || f.relative_path) + ' (Empty Folder)'
@@ -2312,6 +2372,10 @@
 
                         const srcLabel = isPush ? '💻 Server Source' : '📱 Client Source';
                         const dstLabel = isPush ? '📱 Client Saved' : '💻 Server Saved';
+                        const showCancelBtn = canCancelSessionFiles && f.status === 'pending' && !isDirEntry;
+                        const cancelBtnHtml = showCancelBtn
+                            ? `<button class="btn-file-cancel" onclick="openFileCancelModal(${f.id})" title="Cancel this file" aria-label="Cancel ${escapeHtml(displayName)}">✕</button>`
+                            : '';
 
                         return `
                         <div class="files-table-row" title="Relative Path: ${escapeHtml(f.relative_path || '')}">
@@ -2330,7 +2394,10 @@
                             </div>
                             <div style="color:var(--text-secondary); font-family:Consolas,monospace;">${sizeLabel}</div>
                             <div style="color:var(--text-secondary); font-family:Consolas,monospace;">${f.chunks_done}/${f.chunks_total} chunks</div>
-                            <div><span class="${getStatusBadgeClass(f.status)}">${escapeHtml(f.status)}</span></div>
+                            <div class="status-cell-wrap">
+                                <span class="${getStatusBadgeClass(f.status)}">${escapeHtml(f.status)}</span>
+                                ${cancelBtnHtml}
+                            </div>
                             <div style="color:var(--text-secondary);">${f.transferred_at ? formatDate(f.transferred_at, true) : 'Not completed'}</div>
                         </div>
                         `;
@@ -2703,6 +2770,49 @@
                 })
             });
             await pollProgress();
+        }
+
+        let currentSessionFilesById = {};
+        let pendingFileCancelTarget = null;
+
+        function openFileCancelModal(rowId) {
+            const f = currentSessionFilesById[rowId];
+            if (!f || !selectedSessionToken) return;
+            pendingFileCancelTarget = {
+                session_token: selectedSessionToken,
+                relative_path: f.relative_path
+            };
+            document.getElementById('fc-file-name').innerText = f.name || f.relative_path;
+            document.getElementById('fc-rel-path').innerText = f.relative_path;
+            document.getElementById('fc-size-chunks').innerText =
+                `${formatBytes(f.size)} · ${f.chunks_done}/${f.chunks_total} chunks received`;
+            document.getElementById('file-cancel-overlay').style.display = 'flex';
+        }
+
+        function closeFileCancelModal() {
+            pendingFileCancelTarget = null;
+            document.getElementById('file-cancel-overlay').style.display = 'none';
+        }
+
+        async function confirmSingleFileCancel() {
+            if (!pendingFileCancelTarget) return;
+            const target = pendingFileCancelTarget;
+            closeFileCancelModal();
+
+            await fetch('/api/action', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'cancel_file',
+                    session_token: target.session_token,
+                    relative_path: target.relative_path
+                })
+            });
+            await pollProgress();
+            await loadSessionsSidebar();
+            if (selectedSessionToken === target.session_token) {
+                await refreshSelectedSessionDetail();
+            }
         }
 
         /* --- DIRECTORY NAVIGATION & TREE RENDERING --- */
