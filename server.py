@@ -206,6 +206,12 @@ def abort_pending_conflict():
             pending_conflict_data = None
             conflict_resolution_event.set()
 
+
+cancelled_files_lock = threading.Lock()
+cancelled_file_keys = set()
+cancelled_file_ids = set()
+
+
 def hash_password(raw_password):
     if not raw_password:
         return ""
@@ -1062,6 +1068,114 @@ def perform_cancel(session_token=None, reason="User cancelled transfer"):
     return removed_count
 
 
+def perform_cancel_single_file(session_token, relative_path):
+    """Cancel a single pending file in an active/paused/interrupted session without stopping other files."""
+    global current_active_token, push_transfer_active
+    norm_rel = normalize_rel_path(relative_path)
+    if not session_token or not norm_rel:
+        return False, "Missing session token or file path."
+
+    direction = get_session_direction(session_token)
+    session_finished = False
+    final_sess_status = None
+
+    with db_lock:
+        s_row = history_conn.execute(
+            "SELECT status, destination_path FROM transfer_sessions WHERE session_token=?",
+            (session_token,)
+        ).fetchone()
+        if not s_row:
+            return False, "Session not found."
+        sess_status, base_save_dir = s_row[0], (s_row[1] or SAVE_DIRECTORY)
+        if sess_status not in ('active', 'paused', 'interrupted'):
+            return False, f"Cannot cancel file in a '{sess_status}' session."
+
+        hf_row = history_conn.execute(
+            "SELECT file_id, save_path, pre_existed, status FROM transfer_history_files WHERE session_token=? AND relative_path=?",
+            (session_token, norm_rel)
+        ).fetchone()
+        if not hf_row:
+            return False, "File not found in this session."
+        if hf_row[3] in ('completed', 'cancelled', 'skipped', 'rolled_back'):
+            return False, f"File is already {hf_row[3]}."
+
+        f_row = db_conn.execute(
+            "SELECT file_id, save_path, pre_existed FROM files WHERE session_token=? AND relative_path=?",
+            (session_token, norm_rel)
+        ).fetchone()
+        file_id = f_row[0] if f_row else hf_row[0]
+        save_path = (f_row[1] if f_row else None) or hf_row[1]
+        pre_existed = (f_row[2] if f_row else hf_row[2]) or 0
+
+        with cancelled_files_lock:
+            cancelled_file_keys.add((session_token, norm_rel))
+            if file_id:
+                cancelled_file_ids.add(file_id)
+
+        if direction == 'pull':
+            target = save_path if save_path else resolve_local_save_path(base_save_dir, norm_rel)
+            safe_target = win_long_path(target)
+            flock = get_file_lock(file_id) if file_id else threading.Lock()
+            with flock:
+                if file_id:
+                    close_cached_file_handle(file_id)
+                if target and os.path.exists(safe_target) and not pre_existed:
+                    try:
+                        os.remove(safe_target)
+                        cleanup_empty_parent_dirs(target, base_save_dir)
+                    except Exception as e:
+                        print(f"[!] Could not remove partial file {target}: {e}")
+            if file_id:
+                release_file_lock(file_id)
+
+        if file_id:
+            db_conn.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
+            db_conn.execute("DELETE FROM files WHERE file_id=?", (file_id,))
+
+        history_conn.execute("""
+            UPDATE transfer_history_files
+            SET status = 'cancelled'
+            WHERE session_token = ? AND relative_path = ? AND status != 'completed'
+        """, (session_token, norm_rel))
+
+        rem_pending = db_conn.execute("""
+            SELECT COUNT(*) FROM chunks c
+            INNER JOIN files f ON c.file_id = f.file_id
+            WHERE f.session_token = ? AND c.status = 'pending'
+        """, (session_token,)).fetchone()[0] or 0
+
+        if rem_pending == 0 and sess_status == 'active':
+            comp_count = history_conn.execute(
+                "SELECT COUNT(*) FROM transfer_history_files WHERE session_token=? AND status='completed'",
+                (session_token,)
+            ).fetchone()[0] or 0
+            final_sess_status = 'completed' if comp_count > 0 else 'cancelled'
+            sync_session_metrics(session_token, override_status=final_sess_status)
+            set_meta('transfer_state', final_sess_status)
+            if current_active_token == session_token:
+                current_active_token = None
+            session_finished = True
+        else:
+            sync_session_metrics(session_token)
+
+    send_control_command({
+        "action": "cancel_file",
+        "session_token": session_token,
+        "relative_path": norm_rel,
+        "direction": direction,
+        "session_completed": session_finished,
+        "final_status": final_sess_status or ""
+    })
+
+    if session_finished:
+        if direction == 'push':
+            stop_push_workers()
+        finalize_db_wal()
+
+    print(f"[*] Cancelled single file '{norm_rel}' in {direction.upper()} session {session_token[:8]}.")
+    return True, f"Cancelled {os.path.basename(norm_rel)}."
+
+
 def perform_rollback(session_token=None):
     """
     Rollback operation for a specific transfer session (both PULL and PUSH):
@@ -1211,11 +1325,18 @@ def process_and_compress_push_chunks(local_mapping, manifest, chunk_queue, missi
         missing_indices = sorted(m_entry.get("missing", []))
         full_path = local_mapping.get(rel_path) or file_info.get("source_path")
 
+        with cancelled_files_lock:
+            if server_file_id in cancelled_file_ids:
+                continue
+
         try:
             with open(win_long_path(full_path), 'rb') as f:
                 for chunk_index in missing_indices:
                     if not push_transfer_active:
                         break
+                    with cancelled_files_lock:
+                        if server_file_id in cancelled_file_ids:
+                            break
                     f.seek(chunk_index * CHUNK_SIZE)
                     raw_bytes = f.read(CHUNK_SIZE) or b""
                     while push_transfer_active:
@@ -1512,6 +1633,15 @@ def handle_push_worker_stream(conn, worker_session_token):
                     pass
                 break
 
+            with cancelled_files_lock:
+                is_file_cancelled = (
+                    (worker_session_token, chunk.get("relative_path", "")) in cancelled_file_keys
+                    or chunk.get("server_file_id") in cancelled_file_ids
+                )
+            if is_file_cancelled:
+                push_work_queue.task_done()
+                continue
+
             comp_mode = chunk.get("comp", "zlib")
             if "data" in chunk:
                 chunk_data = chunk["data"]
@@ -1545,6 +1675,8 @@ def handle_push_worker_stream(conn, worker_session_token):
                 push_work_queue.task_done()
                 break
             push_work_queue.task_done()
+            if ack_msg.get("skipped_cancelled"):
+                continue
 
             srv_file_id = chunk.get("server_file_id")
             chunk_idx = chunk["chunk_index"]
@@ -2756,6 +2888,13 @@ def api_action():
         removed = perform_cancel(session_token=req_token, reason="UI Cancel button")
         return jsonify({"status": "success", "state": get_meta('transfer_state', 'idle'), "removed_partial": removed})
 
+    if cmd == "cancel_file":
+        rel_path = data.get("relative_path")
+        if not req_token or not rel_path:
+            return jsonify({"status": "error", "message": "Session token and relative path are required."})
+        ok, msg = perform_cancel_single_file(req_token, rel_path)
+        return jsonify({"status": "success" if ok else "error", "message": msg})
+
     if cmd == "rollback_transfer":
         removed = perform_rollback(session_token=req_token)
         return jsonify({"status": "success", "state": "idle", "removed_files": removed})
@@ -3119,13 +3258,30 @@ def handle_worker_stream(conn, worker_session_token):
                 raw_data = dctx.decompress(compressed_payload)
             file_id, chunk_index = meta["file_id"], meta["chunk_index"]
 
+            with cancelled_files_lock:
+                was_cancelled = file_id in cancelled_file_ids
+
             with db_lock:
                 row = db_conn.execute(
                     "SELECT session_token, relative_path, save_path, size, atime, mtime FROM files WHERE file_id=?",
                     (file_id,)
                 ).fetchone()
-                if not row:
-                    break
+                if not row or was_cancelled:
+                    sc_row = history_conn.execute("""
+                        SELECT completed_files, total_files, received_chunks, total_chunks, status
+                        FROM transfer_sessions WHERE session_token = ?
+                    """, (worker_session_token,)).fetchone()
+                    conn.sendall((json.dumps({
+                        "status": "ack",
+                        "skipped_cancelled": True,
+                        "file_completed": False,
+                        "completed_files": sc_row[0] if sc_row else 0,
+                        "total_files": sc_row[1] if sc_row else 0,
+                        "received_chunks": sc_row[2] if sc_row else 0,
+                        "total_chunks": sc_row[3] if sc_row else 0,
+                        "session_completed": bool(sc_row and sc_row[4] in ('completed', 'cancelled'))
+                    }) + "\n").encode('utf-8'))
+                    continue
                 file_session_token, rel_path, saved_path, file_size, atime, mtime = (
                     row[0], row[1], row[2], row[3] or 0, row[4], row[5]
                 )
