@@ -341,6 +341,10 @@ client_conflict_lock = threading.Lock()
 client_conflict_result = None
 client_conflict_event = threading.Event()
 
+cancelled_files_lock = threading.Lock()
+cancelled_file_keys = set()
+cancelled_file_ids = set()
+
 
 def request_remote_conflict_resolution(c_sock, conflict_descriptor):
     global client_conflict_result
@@ -820,6 +824,76 @@ def perform_client_push_cancel(session_token):
     return removed_count
 
 
+def perform_client_cancel_single_file(session_token, relative_path, direction='pull', session_completed=False, final_status=''):
+    """Handle server-requested single-file cancellation on the client for both PULL and PUSH."""
+    global transfer_active, push_receiving_active
+    norm_rel = normalize_rel_path(relative_path)
+    if not session_token or not norm_rel:
+        return
+
+    eff_dir = (direction or get_client_session_direction(session_token) or 'pull').lower()
+    with db_lock:
+        s_row = history_conn.execute(
+            "SELECT destination_path FROM transfer_sessions WHERE session_token=?",
+            (session_token,)
+        ).fetchone()
+        base_save_dir = (s_row[0] if (s_row and s_row[0]) else None) or LAST_BROWSED_DIR or CLIENT_SAVE_DIRECTORY
+
+        hf_row = history_conn.execute(
+            "SELECT file_id, save_path, pre_existed FROM transfer_history_files WHERE session_token=? AND relative_path=?",
+            (session_token, norm_rel)
+        ).fetchone()
+        f_row = state_conn.execute(
+            "SELECT file_id, save_path, pre_existed FROM files WHERE session_token=? AND relative_path=?",
+            (session_token, norm_rel)
+        ).fetchone() if eff_dir == 'push' else None
+
+        file_id = (f_row[0] if f_row else None) or (hf_row[0] if hf_row else None)
+        save_path = (f_row[1] if f_row else None) or (hf_row[1] if hf_row else None)
+        pre_existed = (f_row[2] if f_row else (hf_row[2] if hf_row else 0)) or 0
+
+        with cancelled_files_lock:
+            cancelled_file_keys.add((session_token, norm_rel))
+            if file_id:
+                cancelled_file_ids.add(file_id)
+
+        if eff_dir == 'push':
+            target = save_path if save_path else resolve_local_save_path(base_save_dir, norm_rel)
+            safe_target = win_long_path(target)
+            flock = get_file_lock(file_id) if file_id else threading.Lock()
+            with flock:
+                if file_id:
+                    close_cached_file_handle(file_id)
+                if target and os.path.exists(safe_target) and not pre_existed:
+                    try:
+                        os.remove(safe_target)
+                        cleanup_empty_parent_dirs(target, base_save_dir)
+                    except Exception as e:
+                        print(f"[!] Could not remove partial pushed file {target}: {e}")
+            if file_id:
+                release_file_lock(file_id)
+                state_conn.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
+                state_conn.execute("DELETE FROM files WHERE file_id=?", (file_id,))
+
+        history_conn.execute("""
+            UPDATE transfer_history_files
+            SET status = 'cancelled'
+            WHERE session_token = ? AND relative_path = ? AND status != 'completed'
+        """, (session_token, norm_rel))
+
+        if session_completed:
+            sync_client_session_progress(session_token, override_status=(final_status or 'completed'))
+        else:
+            sync_client_session_progress(session_token)
+
+    if session_completed:
+        stop_local_workers()
+        finalize_db_wal()
+
+    with console_print_lock:
+        print(f"[*] Cancelled single file '{norm_rel}' ({eff_dir.upper()}) for session {session_token[:8]}.")
+
+
 def perform_client_push_rollback(session_token):
     """
     When a PUSH (Server -> Client) transfer is rolled back, delete ALL non-pre-existing files
@@ -1157,11 +1231,18 @@ def process_and_compress_chunks(local_mapping, manifest, chunk_queue, missing_ma
         missing_indices = sorted(missing_map[rel_path]["missing"])
         full_path = local_mapping.get(rel_path)
 
+        with cancelled_files_lock:
+            if file_id in cancelled_file_ids:
+                continue
+
         try:
             with open(win_long_path(full_path), 'rb') as f:
                 for chunk_index in missing_indices:
                     if not transfer_active:
                         break
+                    with cancelled_files_lock:
+                        if file_id in cancelled_file_ids:
+                            break
                     f.seek(chunk_index * CHUNK_SIZE)
                     raw_bytes = f.read(CHUNK_SIZE) or b""
                     while transfer_active:
@@ -1210,6 +1291,15 @@ def stream_pull_chunks_on_socket(worker_socket, chunk_queue, session_token, serv
             chunk_queue.task_done()
             break
 
+        with cancelled_files_lock:
+            is_file_cancelled = (
+                (session_token, chunk.get("relative_path", "")) in cancelled_file_keys
+                or chunk.get("file_id") in cancelled_file_ids
+            )
+        if is_file_cancelled:
+            chunk_queue.task_done()
+            continue
+
         comp_mode = chunk.get("comp", "zstd" if HAS_ZSTD else "zlib")
         if "data" in chunk:
             chunk_data = chunk["data"]
@@ -1244,6 +1334,8 @@ def stream_pull_chunks_on_socket(worker_socket, chunk_queue, session_token, serv
             chunk_queue.task_done()
             break
         chunk_queue.task_done()
+        if isinstance(ack_msg, dict) and ack_msg.get("skipped_cancelled"):
+            continue
 
         if isinstance(ack_msg, dict):
             rel_p = ack_msg.get("relative_path") or chunk.get("relative_path", "")
@@ -1727,13 +1819,30 @@ def receive_push_chunks_on_socket(worker_socket, session_token, server_ip, srv_n
         file_id = meta["file_id"]
         chunk_index = meta["chunk_index"]
 
+        with cancelled_files_lock:
+            was_cancelled = file_id in cancelled_file_ids
+
         with db_lock:
             row = state_conn.execute(
                 "SELECT session_token, relative_path, save_path, size, atime, mtime FROM files WHERE file_id=?",
                 (file_id,)
             ).fetchone()
-            if not row:
-                break
+            if not row or was_cancelled:
+                sc_row = history_conn.execute("""
+                    SELECT completed_files, total_files, received_chunks, total_chunks, status
+                    FROM transfer_sessions WHERE session_token = ?
+                """, (session_token,)).fetchone()
+                worker_socket.sendall((json.dumps({
+                    "status": "ack",
+                    "skipped_cancelled": True,
+                    "file_completed": False,
+                    "completed_files": sc_row[0] if sc_row else 0,
+                    "total_files": sc_row[1] if sc_row else 0,
+                    "received_chunks": sc_row[2] if sc_row else 0,
+                    "total_chunks": sc_row[3] if sc_row else 0,
+                    "session_completed": bool(sc_row and sc_row[4] in ('completed', 'cancelled'))
+                }) + "\n").encode('utf-8'))
+                continue
             f_token, rel_path, final_path, file_size, atime, mtime = (
                 row[0], row[1], row[2], row[3] or 0, row[4], row[5]
             )
@@ -2468,6 +2577,15 @@ def run_control_session(server_ip, server_port):
                             "apply_to_all": bool(cmd.get("apply_to_all", False))
                         }
                         client_conflict_event.set()
+
+                elif action == "cancel_file":
+                    perform_client_cancel_single_file(
+                        cmd.get("session_token") or master_session_token,
+                        cmd.get("relative_path"),
+                        direction=cmd.get("direction"),
+                        session_completed=bool(cmd.get("session_completed", False)),
+                        final_status=cmd.get("final_status", "")
+                    )
 
                 elif action == "start_transfer":
                     paths = cmd.get("paths", [])
