@@ -564,7 +564,7 @@
         /* --- FILE LIST TABLE HEADER & TREE --- */
         .list-header {
             display: grid;
-            grid-template-columns: minmax(170px, 1fr) 130px 85px 38px;
+            grid-template-columns: minmax(170px, 1fr) 130px 85px 68px;
             padding: 7px 12px;
             background-color: #181e29;
             border-bottom: 1px solid var(--border-color);
@@ -586,7 +586,7 @@
         .tree-node { position: relative; }
         .tree-item-container {
             display: grid;
-            grid-template-columns: minmax(170px, 1fr) 130px 85px 38px;
+            grid-template-columns: minmax(170px, 1fr) 130px 85px 68px;
             align-items: center;
             padding: 6px 8px;
             margin-bottom: 1px;
@@ -648,7 +648,26 @@
             display: flex;
             justify-content: flex-end;
             align-items: center;
+            gap: 8px;
             padding-right: 4px;
+        }
+        .btn-row-rename {
+            padding: 2px 5px;
+            min-width: 24px;
+            min-height: 24px;
+            justify-content: center;
+            font-size: 12px;
+            background: transparent;
+            border-color: transparent;
+            color: var(--text-muted);
+            opacity: 0.55;
+        }
+        .tree-item-container:hover .btn-row-rename,
+        .btn-row-rename:hover {
+            opacity: 1;
+            color: var(--text-main);
+            background: var(--card-bg);
+            border-color: var(--border-color);
         }
         .expander {
             width: 18px;
@@ -1247,7 +1266,7 @@
 
             /* Spacious 2-line file rows with 44px checkbox touch target */
             .list-header {
-                grid-template-columns: 1fr 48px;
+                grid-template-columns: 1fr 88px;
                 padding: 8px 12px;
                 font-size: 11.5px;
             }
@@ -1259,7 +1278,7 @@
                 padding: 4px 6px 12px 6px;
             }
             .tree-item-container {
-                grid-template-columns: 1fr 48px;
+                grid-template-columns: 1fr 88px;
                 padding: 10px 6px 10px 10px;
                 min-height: 56px;
                 border-radius: 10px;
@@ -1271,10 +1290,19 @@
             .item-submeta { display: block; }
             .item-date, .item-size { display: none; }
             .item-checkbox {
-                width: 48px;
+                width: 88px;
                 height: 44px;
-                justify-content: center;
-                padding-right: 0;
+                justify-content: flex-end;
+                gap: 10px;
+                padding-right: 6px;
+            }
+            .btn-row-rename {
+                min-width: 34px;
+                min-height: 34px;
+                font-size: 15px;
+                opacity: 0.9;
+                background: var(--card-bg);
+                border-color: var(--border-subtle);
             }
             input[type="checkbox"] {
                 width: 22px;
@@ -1545,6 +1573,7 @@
                         onkeydown="handleAddressKey(event, 'remote')">
                     <button class="nav-btn" onclick="navigateToInput('remote')" title="Go to path" aria-label="Go to remote path">→</button>
                     <button class="nav-btn" onclick="navigateToInput('remote')" title="Refresh directory" aria-label="Refresh remote folder">↻</button>
+                    <button class="nav-btn" onclick="openFsModal('mkdir', 'remote')" title="Create new folder on Remote Client" aria-label="New remote folder">📁+</button>
                     <button class="nav-btn mobile-filter-toggle" onclick="toggleMobileFilter('remote')" title="Search files" aria-label="Filter remote files">🔍</button>
                     <input type="text" class="filter-input" id="remote-filter-input"
                         placeholder="🔍 Filter files..."
@@ -1588,6 +1617,7 @@
                         onkeydown="handleAddressKey(event, 'local')">
                     <button class="nav-btn" onclick="navigateToInput('local')" title="Go to path & set as destination" aria-label="Go to local path">→</button>
                     <button class="nav-btn" onclick="navigateToInput('local')" title="Refresh directory" aria-label="Refresh local folder">↻</button>
+                    <button class="nav-btn" onclick="openFsModal('mkdir', 'local')" title="Create new folder on Local Server" aria-label="New local folder">📁+</button>
                     <button class="nav-btn mobile-filter-toggle" onclick="toggleMobileFilter('local')" title="Search files" aria-label="Filter local files">🔍</button>
                     <input type="text" class="filter-input" id="local-filter-input"
                         placeholder="🔍 Filter files..."
@@ -1930,6 +1960,31 @@
                 <div style="display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap;">
                     <button onclick="closeFileCancelModal()" style="min-height:40px;">Keep Transferring</button>
                     <button class="btn-rollback" onclick="confirmSingleFileCancel()" style="min-height:40px; font-weight:600;">✖ Yes, Cancel File</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- NEW FOLDER / RENAME MODAL -->
+    <div class="connect-overlay" id="fs-op-overlay" style="z-index: 1260;">
+        <div class="connect-card" style="max-width: 480px;">
+            <div class="connect-card-header">
+                <div>
+                    <h1 id="fs-modal-title">📁 New Folder</h1>
+                    <p id="fs-modal-subtitle" style="word-break:break-all;">Location: —</p>
+                </div>
+                <button onclick="closeFsModal()" aria-label="Close">✕</button>
+            </div>
+            <div class="connect-card-body">
+                <div class="password-auth-controls">
+                    <input type="text" id="fs-modal-input"
+                        placeholder="Enter name..."
+                        onkeydown="if(event.key==='Enter'){submitFsModal();} else if(event.key==='Escape'){closeFsModal();}">
+                </div>
+                <div id="fs-modal-error" style="font-size:12px; color:#ff7b72; display:none;"></div>
+                <div style="display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap;">
+                    <button onclick="closeFsModal()" style="min-height:40px;">Cancel</button>
+                    <button class="btn-primary-connect" id="fs-modal-submit" onclick="submitFsModal()" style="min-height:40px;">Create</button>
                 </div>
             </div>
         </div>
@@ -2815,6 +2870,98 @@
             }
         }
 
+        let pendingFsOp = null;
+
+        function openFsModal(mode, source, itemPath = '', itemName = '', isDir = false) {
+            if (source === 'remote' && !lastProgressData.client_online) {
+                openConnectOverlay(true);
+                return;
+            }
+            const currentDir = panelState[source].currentPath || document.getElementById(`${source}-path-input`).value.trim();
+            if (mode === 'mkdir' && (!currentDir || currentDir === 'DRIVES')) {
+                alert('Open a drive or folder first before creating a new folder.');
+                return;
+            }
+
+            pendingFsOp = { mode, source, parentPath: currentDir, oldPath: itemPath, oldName: itemName };
+            const titleEl = document.getElementById('fs-modal-title');
+            const subEl = document.getElementById('fs-modal-subtitle');
+            const inp = document.getElementById('fs-modal-input');
+            const errEl = document.getElementById('fs-modal-error');
+            const subBtn = document.getElementById('fs-modal-submit');
+
+            errEl.style.display = 'none';
+            errEl.innerText = '';
+
+            if (mode === 'mkdir') {
+                titleEl.innerText = `📁 New Folder (${source === 'remote' ? 'Remote Client' : 'Local Server'})`;
+                subEl.innerText = `Create inside: ${currentDir}`;
+                inp.value = '';
+                inp.placeholder = 'Enter new folder name...';
+                subBtn.innerText = 'Create Folder';
+            } else {
+                titleEl.innerText = `✏️ Rename (${source === 'remote' ? 'Remote Client' : 'Local Server'})`;
+                subEl.innerText = `Current path: ${itemPath}`;
+                inp.value = itemName;
+                inp.placeholder = 'Enter new name...';
+                subBtn.innerText = 'Rename';
+            }
+
+            document.getElementById('fs-op-overlay').style.display = 'flex';
+            setTimeout(() => {
+                inp.focus();
+                if (mode === 'rename' && !isDir && itemName.includes('.')) {
+                    const dotIdx = itemName.lastIndexOf('.');
+                    inp.setSelectionRange(0, dotIdx > 0 ? dotIdx : itemName.length);
+                } else {
+                    inp.select();
+                }
+            }, 40);
+        }
+
+        function closeFsModal() {
+            pendingFsOp = null;
+            document.getElementById('fs-op-overlay').style.display = 'none';
+        }
+
+        async function submitFsModal() {
+            if (!pendingFsOp) return;
+            const inp = document.getElementById('fs-modal-input');
+            const errEl = document.getElementById('fs-modal-error');
+            const newName = inp.value.trim();
+
+            if (!newName) {
+                errEl.innerText = 'Name cannot be empty.';
+                errEl.style.display = 'block';
+                return;
+            }
+
+            const op = pendingFsOp;
+            const endpoint = op.mode === 'mkdir' ? '/api/fs/mkdir' : '/api/fs/rename';
+            const body = op.mode === 'mkdir'
+                ? { target: op.source, parent_path: op.parentPath, name: newName }
+                : { target: op.source, old_path: op.oldPath, new_name: newName };
+
+            try {
+                const res = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+                const data = await res.json();
+                if (data.status === 'success') {
+                    closeFsModal();
+                    await initializeRoot(op.source, panelState[op.source].currentPath);
+                } else {
+                    errEl.innerText = data.message || 'Operation failed.';
+                    errEl.style.display = 'block';
+                }
+            } catch (e) {
+                errEl.innerText = 'Network error while communicating with server.';
+                errEl.style.display = 'block';
+            }
+        }
+
         /* --- DIRECTORY NAVIGATION & TREE RENDERING --- */
         function handleAddressKey(event, source) {
             if (event.key === 'Enter') {
@@ -3049,6 +3196,17 @@
                         checkCol.className = 'item-checkbox';
                         let cb = null;
                         if (data.current_path !== 'DRIVES') {
+                            const renBtn = document.createElement('button');
+                            renBtn.className = 'btn-row-rename';
+                            renBtn.innerText = '✏️';
+                            renBtn.title = `Rename ${item.name}`;
+                            renBtn.setAttribute('aria-label', `Rename ${item.name}`);
+                            renBtn.onclick = (e) => {
+                                e.stopPropagation();
+                                openFsModal('rename', source, item.path, item.name, item.is_dir);
+                            };
+                            checkCol.appendChild(renBtn);
+
                             cb = document.createElement('input');
                             cb.type = 'checkbox';
                             cb.value = item.path;
@@ -3063,7 +3221,7 @@
                             };
                             checkCol.onclick = (e) => {
                                 e.stopPropagation();
-                                if (e.target !== cb) {
+                                if (e.target !== cb && e.target !== renBtn) {
                                     cb.checked = !cb.checked;
                                     row.classList.toggle('selected-row', cb.checked);
                                     updateSmartToolbar();
