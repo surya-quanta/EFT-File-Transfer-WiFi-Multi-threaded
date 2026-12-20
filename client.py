@@ -111,7 +111,24 @@ def get_all_client_ips():
         except Exception:
             pass
 
-    probe_targets = arp_peers + [
+    if CLIENT_OS in ('android', 'linux'):
+        try:
+            import fcntl
+            for ifname in ('wlan0', 'wlan1', 'ap0', 'swlan0', 'softap0', 'rndis0', 'eth0', 'usb0'):
+                s_if = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    packed = struct.pack('256s', ifname.encode('utf-8')[:15])
+                    ip_if = socket.inet_ntoa(fcntl.ioctl(s_if.fileno(), 0x8915, packed)[20:24])
+                    if ip_if and not ip_if.startswith(('127.', '0.', '192.0.0.')):
+                        ips.add(ip_if)
+                except OSError:
+                    pass
+                finally:
+                    s_if.close()
+        except Exception:
+            pass
+
+    probe_targets = arp_peers + list(globals().get('known_server_ips') or []) + [
         '10.255.255.254', '192.168.1.1', '192.168.0.1',
         '192.168.43.1', '192.168.137.1', '172.16.0.1', '8.8.8.8'
     ]
@@ -151,10 +168,24 @@ def get_all_client_ips():
     except Exception:
         pass
 
+    if CLIENT_OS == 'android' and shutil.which('termux-wifi-connectioninfo'):
+        try:
+            wifi_out = subprocess.check_output(
+                ['termux-wifi-connectioninfo'], stderr=subprocess.DEVNULL, text=True, timeout=1.5
+            )
+            wifi_ip = json.loads(wifi_out).get('ip', '')
+            if wifi_ip and not wifi_ip.startswith(('127.', '0.', '192.0.0.')):
+                ips.add(wifi_ip)
+        except Exception:
+            pass
+
+    if verified_client_lan_ip and not verified_client_lan_ip.startswith(('127.', '192.0.0.')):
+        ips.add(verified_client_lan_ip)
+
     # Filter out Android 192.0.0.x 464XLAT cellular addresses and sort RFC1918 Wi-Fi/Hotspot IPs first
     lan_ips = [ip for ip in ips if not ip.startswith('192.0.0.')]
     if not lan_ips:
-        return sorted(ips) if ips else ['127.0.0.1']
+        return [verified_client_lan_ip] if verified_client_lan_ip else (sorted(ips) if ips else ['127.0.0.1'])
 
     # If we know active_server_ip (e.g. 10.211.79.3), prefer the client IP on the same /24 subnet (10.211.79.105)
     if active_server_ip:
@@ -164,6 +195,9 @@ def get_all_client_ips():
                 return [lip] + [x for x in lan_ips if x != lip]
 
     return sorted(lan_ips)
+
+
+verified_client_lan_ip = None
 
 
 def get_local_ip():
@@ -234,6 +268,7 @@ transfer_lock = threading.Lock()
 console_print_lock = threading.Lock()
 control_send_lock = threading.Lock()
 work_queue = None
+retry_queue = None
 master_session_token = None
 connect_trigger_event = threading.Event()
 
@@ -1086,6 +1121,56 @@ def list_directory(target_path):
         return {"status": "error", "message": str(e), "os": CLIENT_OS, "current_path": target_path}
 
 
+def validate_fs_name(name):
+    cleaned = (name or "").strip()
+    if not cleaned or cleaned in (".", "..") or "/" in cleaned or "\\" in cleaned:
+        return None
+    if CLIENT_OS == 'windows' and any(ch in cleaned for ch in '<>:"|?*'):
+        return None
+    return cleaned
+
+
+def client_mkdir(parent_path, folder_name):
+    if not parent_path or str(parent_path).strip().upper() == "DRIVES":
+        return {"status": "error", "message": "Cannot create a folder in DRIVES root. Open a drive first."}
+    clean_name = validate_fs_name(folder_name)
+    if not clean_name:
+        return {"status": "error", "message": "Invalid folder name."}
+    parent_abs = os.path.abspath(os.path.expanduser(str(parent_path).strip()))
+    if not os.path.isdir(win_long_path(parent_abs)):
+        return {"status": "error", "message": f"Parent directory does not exist: {parent_abs}"}
+    new_dir = os.path.join(parent_abs, clean_name)
+    if os.path.exists(win_long_path(new_dir)):
+        return {"status": "error", "message": f"'{clean_name}' already exists."}
+    try:
+        os.makedirs(win_long_path(new_dir), exist_ok=False)
+        return {"status": "success", "path": new_dir, "name": clean_name}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+def client_rename(old_path, new_name):
+    if not old_path or str(old_path).strip().upper() == "DRIVES":
+        return {"status": "error", "message": "Invalid item path."}
+    clean_name = validate_fs_name(new_name)
+    if not clean_name:
+        return {"status": "error", "message": "Invalid new name."}
+    old_abs = os.path.abspath(os.path.expanduser(str(old_path).strip()))
+    if not os.path.exists(win_long_path(old_abs)):
+        return {"status": "error", "message": "Target item no longer exists."}
+    parent_dir = os.path.dirname(old_abs.rstrip('/\\'))
+    new_abs = os.path.join(parent_dir, clean_name)
+    if old_abs == new_abs:
+        return {"status": "success", "old_path": old_abs, "new_path": new_abs, "name": clean_name}
+    if os.path.normcase(old_abs) != os.path.normcase(new_abs) and os.path.exists(win_long_path(new_abs)):
+        return {"status": "error", "message": f"'{clean_name}' already exists in this folder."}
+    try:
+        os.rename(win_long_path(old_abs), win_long_path(new_abs))
+        return {"status": "success", "old_path": old_abs, "new_path": new_abs, "name": clean_name}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
 import stat as stat_module
 
 
@@ -1278,18 +1363,30 @@ def process_and_compress_chunks(local_mapping, manifest, chunk_queue, missing_ma
 
 
 def stream_pull_chunks_on_socket(worker_socket, chunk_queue, session_token, server_ip, srv_name):
-    """Stream compressed PULL chunks over an already-authenticated worker_socket with parallel per-worker compression."""
-    global transfer_active
+    """Stream compressed PULL chunks over an already-authenticated worker_socket with lossless retry_queue."""
+    global transfer_active, retry_queue
     cctx = zstd.ZstdCompressor(level=3) if HAS_ZSTD else None
     while transfer_active and chunk_queue is not None:
-        try:
-            chunk = chunk_queue.get(timeout=0.5)
-        except queue.Empty:
-            continue
+        from_retry = False
+        chunk = None
+        if retry_queue is not None:
+            try:
+                chunk = retry_queue.get_nowait()
+                from_retry = True
+            except queue.Empty:
+                chunk = None
+        if chunk is None:
+            try:
+                chunk = chunk_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
 
         if chunk is None:
-            chunk_queue.task_done()
-            break
+            if from_retry and retry_queue is not None:
+                retry_queue.task_done()
+            else:
+                chunk_queue.task_done()
+            return True
 
         with cancelled_files_lock:
             is_file_cancelled = (
@@ -1297,7 +1394,10 @@ def stream_pull_chunks_on_socket(worker_socket, chunk_queue, session_token, serv
                 or chunk.get("file_id") in cancelled_file_ids
             )
         if is_file_cancelled:
-            chunk_queue.task_done()
+            if from_retry and retry_queue is not None:
+                retry_queue.task_done()
+            else:
+                chunk_queue.task_done()
             continue
 
         comp_mode = chunk.get("comp", "zstd" if HAS_ZSTD else "zlib")
@@ -1325,15 +1425,18 @@ def stream_pull_chunks_on_socket(worker_socket, chunk_queue, session_token, serv
             ack_msg = None
 
         if not ack_msg or not isinstance(ack_msg, dict):
-            # Put the unacknowledged chunk back into chunk_queue so another live worker sends it!
-            if transfer_active and chunk_queue is not None:
-                try:
-                    chunk_queue.put_nowait(chunk)
-                except Exception:
-                    pass
+            # Re-queue into unbounded retry_queue so a full work_queue NEVER drops a chunk
+            if transfer_active and retry_queue is not None:
+                retry_queue.put(chunk)
+            if from_retry and retry_queue is not None:
+                retry_queue.task_done()
+            else:
+                chunk_queue.task_done()
+            return False
+        if from_retry and retry_queue is not None:
+            retry_queue.task_done()
+        else:
             chunk_queue.task_done()
-            break
-        chunk_queue.task_done()
         if isinstance(ack_msg, dict) and ack_msg.get("skipped_cancelled"):
             continue
 
@@ -1398,24 +1501,31 @@ def stream_pull_chunks_on_socket(worker_socket, chunk_queue, session_token, serv
 
 def network_worker(worker_id, chunk_queue, session_token, server_ip, server_port, srv_name):
     global transfer_active
-    worker_socket = None
-    try:
-        worker_socket = connect_socket_to_server(server_ip, server_port, timeout=30.0, connect_timeout=2.5)
-        auth = {"action": "worker_auth", "session_token": session_token}
-        worker_socket.sendall((json.dumps(auth) + "\n").encode('utf-8'))
-
-        ack = worker_socket.recv(1024).decode('utf-8', errors='replace').strip()
-        if "success" not in ack:
-            return
-        stream_pull_chunks_on_socket(worker_socket, chunk_queue, session_token, server_ip, srv_name)
-    except Exception:
-        pass
-    finally:
+    for attempt in range(5):
+        if not transfer_active or not client_running:
+            break
+        worker_socket = None
         try:
-            if worker_socket:
-                worker_socket.close()
+            worker_socket = connect_socket_to_server(server_ip, server_port, timeout=60.0, connect_timeout=3.0)
+            auth = {"action": "worker_auth", "session_token": session_token}
+            worker_socket.sendall((json.dumps(auth) + "\n").encode('utf-8'))
+
+            ack = worker_socket.recv(1024).decode('utf-8', errors='replace').strip()
+            if "success" not in ack:
+                return
+            finished_cleanly = stream_pull_chunks_on_socket(worker_socket, chunk_queue, session_token, server_ip, srv_name)
+            if finished_cleanly or not transfer_active:
+                break
         except Exception:
             pass
+        finally:
+            try:
+                if worker_socket:
+                    worker_socket.close()
+            except Exception:
+                pass
+        if transfer_active and client_running:
+            time.sleep(min(3.0, 0.5 * (attempt + 1)))
 
 # ==============================================================================
 # 2. PUSH ENGINE (Server -> Client): Pre-Allocation & Direct-Write Receiver
@@ -1952,29 +2062,36 @@ def receive_push_chunks_on_socket(worker_socket, session_token, server_ip, srv_n
             break
 def push_network_worker(worker_id, session_token, server_ip, server_port, srv_name):
     global push_receiving_active
-    worker_socket = None
-    try:
-        worker_socket = connect_socket_to_server(server_ip, server_port, timeout=30.0, connect_timeout=2.5)
-        with push_worker_sock_lock:
-            active_push_worker_sockets.add(worker_socket)
-        auth = {"action": "push_worker_auth", "session_token": session_token}
-        worker_socket.sendall((json.dumps(auth) + "\n").encode('utf-8'))
-
-        ack = worker_socket.recv(1024).decode('utf-8', errors='replace').strip()
-        if "success" not in ack:
-            return
-        receive_push_chunks_on_socket(worker_socket, session_token, server_ip, srv_name)
-    except Exception:
-        pass
-    finally:
-        with push_worker_sock_lock:
-            if worker_socket:
-                active_push_worker_sockets.discard(worker_socket)
+    for attempt in range(5):
+        if not push_receiving_active or not client_running:
+            break
+        worker_socket = None
         try:
-            if worker_socket:
-                worker_socket.close()
+            worker_socket = connect_socket_to_server(server_ip, server_port, timeout=60.0, connect_timeout=3.0)
+            with push_worker_sock_lock:
+                active_push_worker_sockets.add(worker_socket)
+            auth = {"action": "push_worker_auth", "session_token": session_token}
+            worker_socket.sendall((json.dumps(auth) + "\n").encode('utf-8'))
+
+            ack = worker_socket.recv(1024).decode('utf-8', errors='replace').strip()
+            if "success" not in ack:
+                return
+            receive_push_chunks_on_socket(worker_socket, session_token, server_ip, srv_name)
+            if not push_receiving_active:
+                break
         except Exception:
             pass
+        finally:
+            with push_worker_sock_lock:
+                if worker_socket:
+                    active_push_worker_sockets.discard(worker_socket)
+            try:
+                if worker_socket:
+                    worker_socket.close()
+            except Exception:
+                pass
+        if push_receiving_active and client_running:
+            time.sleep(min(3.0, 0.5 * (attempt + 1)))
 
 def start_client_push_workers(session_token):
     """Spawn 4 push_network_worker threads to receive compressed chunks from the Server."""
@@ -2060,7 +2177,7 @@ reverse_worker_threads = []
 
 def execute_transfer(target_paths, requested_session_token=None, session_meta=None):
     """Execute a PULL (Client -> Server) transfer using the active control channel for manifest negotiation."""
-    global transfer_active, work_queue, master_session_token, last_pull_manifest_response
+    global transfer_active, work_queue, retry_queue, master_session_token, last_pull_manifest_response
     global active_server_ip, active_server_port, active_server_hostname, active_server_os
     if not active_server_ip:
         return
@@ -2162,6 +2279,7 @@ def execute_transfer(target_paths, requested_session_token=None, session_meta=No
             return
 
         work_queue = queue.Queue(maxsize=20)
+        retry_queue = queue.Queue()
         producer_thread = threading.Thread(
             target=process_and_compress_chunks,
             args=(local_mapping, file_manifest, work_queue, missing_map, server_has_zstd),
@@ -2189,7 +2307,7 @@ def execute_transfer(target_paths, requested_session_token=None, session_meta=No
                 ).fetchone()
                 if r and (r[0] == 'completed' or (r[1] >= r[2] and r[2] > 0)):
                     break
-            if work_queue.empty() and not any(t.is_alive() for t in workers) and not any(t.is_alive() for t in reverse_worker_threads):
+            if work_queue.empty() and (retry_queue is None or retry_queue.empty()) and not any(t.is_alive() for t in workers) and not any(t.is_alive() for t in reverse_worker_threads):
                 break
             time.sleep(0.2)
 
@@ -2349,6 +2467,9 @@ def tcp_invite_listener_loop():
                     conn.sendall((json.dumps(ready_payload) + "\n").encode('utf-8'))
                     ack_resp = recv_json_line(conn)
                     if ack_resp and ack_resp.get("status") == "success":
+                        global verified_client_lan_ip
+                        if ack_resp.get("client_ip") and not ack_resp["client_ip"].startswith(('127.', '192.0.0.')):
+                            verified_client_lan_ip = ack_resp["client_ip"]
                         with upgraded_control_lock:
                             upgraded_control_socket = conn
                         connect_trigger_event.set()
@@ -2479,7 +2600,7 @@ def run_control_session(server_ip, server_port):
     """Connect (or reuse the upgraded invite socket) and maintain the authenticated control channel."""
     global is_connected_to_server, active_server_hostname, active_server_os, active_server_ip
     global master_session_token, upgraded_control_socket, active_control_socket, last_pull_manifest_response
-    global client_conflict_result
+    global client_conflict_result, verified_client_lan_ip
 
     c_sock = None
     with upgraded_control_lock:
@@ -2515,6 +2636,8 @@ def run_control_session(server_ip, server_port):
                 active_server_hostname = ack_resp["server_hostname"]
             if ack_resp.get("server_os"):
                 active_server_os = ack_resp["server_os"].lower()
+            if ack_resp.get("client_ip") and not ack_resp["client_ip"].startswith(('127.', '192.0.0.')):
+                verified_client_lan_ip = ack_resp["client_ip"]
         except Exception:
             try:
                 c_sock.close()
@@ -2529,6 +2652,12 @@ def run_control_session(server_ip, server_port):
     except Exception:
         pass
 
+    try:
+        sock_local_ip = c_sock.getsockname()[0]
+        if sock_local_ip and not sock_local_ip.startswith(('127.', '0.', '192.0.0.')):
+            verified_client_lan_ip = sock_local_ip
+    except Exception:
+        pass
     active_control_socket = c_sock
     is_connected_to_server = True
     print(
@@ -2563,6 +2692,18 @@ def run_control_session(server_ip, server_port):
                 if action == "list_dir":
                     res = list_directory(cmd.get("path"))
                     res["action"] = "dir_result"
+                    with control_send_lock:
+                        c_sock.sendall((json.dumps(res) + "\n").encode('utf-8'))
+
+                elif action == "fs_mkdir":
+                    res = client_mkdir(cmd.get("parent_path"), cmd.get("name"))
+                    res["action"] = "fs_op_result"
+                    with control_send_lock:
+                        c_sock.sendall((json.dumps(res) + "\n").encode('utf-8'))
+
+                elif action == "fs_rename":
+                    res = client_rename(cmd.get("old_path"), cmd.get("new_name"))
+                    res["action"] = "fs_op_result"
                     with control_send_lock:
                         c_sock.sendall((json.dumps(res) + "\n").encode('utf-8'))
 
