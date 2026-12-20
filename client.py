@@ -2908,7 +2908,7 @@ def interactive_history_viewer():
 
         if viewing_session_token is None:
             print(border)
-            print(" ⚡ EFT v3.1 CLIENT — TRANSFER HISTORY VIEWER (client_transfer_history.db)")
+            print(" ⚡ EFT v3.2 CLIENT — TRANSFER HISTORY VIEWER (client_transfer_history.db)")
             print(border)
 
             if not sessions:
@@ -3329,7 +3329,7 @@ def main_client_loop():
 
     auth_badge = "LOCKED (Password Required)" if REQUIRES_PASSWORD else "OPEN (No Password)"
     print("\n" + "=" * 76)
-    print(f"[*] EFT Two-Way Client v3.1 online ({CLIENT_OS.upper()} | {CLIENT_HOSTNAME})")
+    print(f"[*] EFT Two-Way Client v3.2 online ({CLIENT_OS.upper()} | {CLIENT_HOSTNAME})")
     print(f"[*] Local IP    : {get_local_ip()} | Invite Port: {bound_invite_port}")
     print(f"[*] Auth Mode   : {auth_badge}")
     print(f"[*] State DB    : {CLIENT_STATE_DB_PATH}")
@@ -3408,14 +3408,14 @@ def configure_client_firewall_interactive():
 
 
 def run_startup_menu():
-    """Interactive numerical startup menu for EFT Client v3.1."""
+    """Interactive numerical startup menu for EFT Client v3.2."""
     if "--no-menu" in sys.argv:
         main_client_loop()
         return
 
     while True:
         print("\n" + "=" * 68)
-        print(f" ⚡ EFFICIENT FILE TRANSFER (EFT) v3.1 — CLIENT ({CLIENT_HOSTNAME} | {CLIENT_OS.upper()})")
+        print(f" ⚡ EFFICIENT FILE TRANSFER (EFT) v3.2 — CLIENT ({CLIENT_HOSTNAME} | {CLIENT_OS.upper()})")
         print("=" * 68)
         print("  1. Start EFT Client (Configure Password / No Password & Wait for Server)")
         print("  2. Read Old Transfer History (Arrow-Key Viewer)")
