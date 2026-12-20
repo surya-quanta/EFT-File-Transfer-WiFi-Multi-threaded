@@ -3794,7 +3794,7 @@ def interactive_history_viewer():
 
         if viewing_session_token is None:
             print(border)
-            print(" ⚡ EFT v3.1 SERVER — TRANSFER HISTORY VIEWER (transfer_history.db)")
+            print(" ⚡ EFT v3.2 SERVER — TRANSFER HISTORY VIEWER (transfer_history.db)")
             print(border)
 
             if not sessions:
@@ -4209,7 +4209,7 @@ def start_server():
 
     ips_str = ", ".join(get_local_ips())
     print("\n" + "=" * 78)
-    print(f"[*] EFT Two-Way High-Speed Server v3.1 online ({LOCAL_OS.upper()} - {LOCAL_HOSTNAME})")
+    print(f"[*] EFT Two-Way High-Speed Server v3.2 online ({LOCAL_OS.upper()} - {LOCAL_HOSTNAME})")
     print(f"[*] Server Local IPs : {ips_str}")
     print(f"[*] Socket Port      : {PORT} | Web UI: http://127.0.0.1:{WEB_PORT}")
     print(f"[*] Client curl URL  : curl http://{get_primary_local_ip()}:{WEB_PORT}/download/client.py -o client.py")
@@ -4292,14 +4292,14 @@ def configure_server_firewall_interactive():
 
 
 def run_startup_menu():
-    """Interactive numerical startup menu for EFT Server v3.1."""
+    """Interactive numerical startup menu for EFT Server v3.2."""
     if "--no-menu" in sys.argv:
         start_server()
         return
 
     while True:
         print("\n" + "=" * 68)
-        print(f" ⚡ EFFICIENT FILE TRANSFER (EFT) v3.1 — SERVER ({LOCAL_HOSTNAME} | {LOCAL_OS.upper()})")
+        print(f" ⚡ EFFICIENT FILE TRANSFER (EFT) v3.2 — SERVER ({LOCAL_HOSTNAME} | {LOCAL_OS.upper()})")
         print("=" * 68)
         print("  1. Start EFT Server (Two-Way Engine + Web UI on port 8081)")
         print("  2. Read Old Transfer History (Arrow-Key Viewer)")
