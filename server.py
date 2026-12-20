@@ -72,18 +72,48 @@ LOCAL_HOSTNAME = platform.node() or socket.gethostname() or "EFT-Server"
 
 def get_local_ips():
     ips = set()
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.2)
-        s.connect(('8.8.8.8', 80))
-        ips.add(s.getsockname()[0])
-        s.close()
-    except Exception:
-        pass
+    if os.path.exists('/proc/net/fib_trie'):
+        try:
+            with open('/proc/net/fib_trie', 'r') as f:
+                lines = f.read().splitlines()
+            for i, line in enumerate(lines):
+                if '/32 host LOCAL' in line and i > 0:
+                    prev = lines[i - 1].strip().split()
+                    if prev:
+                        cand = prev[-1]
+                        parts = cand.split('.')
+                        if len(parts) == 4 and all(p.isdigit() for p in parts):
+                            if not cand.startswith(('127.', '0.', '192.0.0.')):
+                                ips.add(cand)
+        except Exception:
+            pass
+    if LOCAL_OS in ('linux', 'android'):
+        try:
+            out = subprocess.check_output(['ip', '-4', '-o', 'addr', 'show'], stderr=subprocess.DEVNULL, text=True, timeout=1.0)
+            for line in out.splitlines():
+                parts = line.split()
+                for i, token in enumerate(parts):
+                    if token == 'inet' and i + 1 < len(parts):
+                        addr = parts[i + 1].split('/')[0]
+                        if not addr.startswith(('127.', '192.0.0.')):
+                            ips.add(addr)
+        except Exception:
+            pass
+    for probe_target in ('8.8.8.8', '10.255.255.254', '192.168.1.1', '192.168.43.1'):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.1)
+            s.connect((probe_target, 80))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and not ip.startswith(('127.', '192.0.0.')):
+                ips.add(ip)
+        except Exception:
+            pass
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = info[4][0]
-            if not ip.startswith('127.'):
+            if not ip.startswith(('127.', '192.0.0.')):
                 ips.add(ip)
     except Exception:
         pass
@@ -101,14 +131,22 @@ def get_primary_local_ip():
 
 
 def get_broadcast_targets():
-    """Return 255.255.255.255, 127.0.0.1, directed subnet broadcasts (x.x.x.255), and active ARP table peers."""
+    """Return 255.255.255.255, 127.0.0.1, directed subnet broadcasts (x.x.x.255), and active ARP/neighbor peers."""
     targets = {'255.255.255.255', '127.0.0.1'}
     for ip in get_local_ips():
         parts = ip.split('.')
         if len(parts) == 4 and not ip.startswith('127.'):
             targets.add(f"{parts[0]}.{parts[1]}.{parts[2]}.255")
             targets.add(f"{parts[0]}.{parts[1]}.{parts[2]}.1")
-    # Also read the OS ARP table so hotspot/tethered peers receive direct unicast UDP probes
+    if os.path.exists('/proc/net/arp'):
+        try:
+            with open('/proc/net/arp', 'r') as f:
+                for line in f.read().splitlines()[1:]:
+                    cols = line.split()
+                    if cols and len(cols[0].split('.')) == 4 and not cols[0].startswith(('127.', '224.', '239.', '255.')):
+                        targets.add(cols[0])
+        except Exception:
+            pass
     try:
         arp_out = subprocess.check_output(['arp', '-a'], stderr=subprocess.DEVNULL, text=True, timeout=1.0)
         for token in arp_out.replace('(', ' ').replace(')', ' ').split():
@@ -166,6 +204,7 @@ worker_conn_lock = threading.Lock()
 push_transfer_active = False
 push_transfer_lock = threading.Lock()
 push_work_queue = None
+push_retry_queue = None
 console_print_lock = threading.Lock()
 
 waiting_clients = {}
@@ -173,6 +212,8 @@ waiting_clients_lock = threading.Lock()
 
 last_dir_result = None
 dir_result_event = threading.Event()
+last_fs_op_result = None
+fs_op_result_event = threading.Event()
 server_running = True
 
 
@@ -462,6 +503,56 @@ def list_os_directory(target_path, default_path):
         }
     except Exception as e:
         return {"status": "error", "message": str(e), "os": LOCAL_OS, "current_path": target_path}
+
+
+def validate_fs_name(name):
+    cleaned = (name or "").strip()
+    if not cleaned or cleaned in (".", "..") or "/" in cleaned or "\\" in cleaned:
+        return None
+    if LOCAL_OS == 'windows' and any(ch in cleaned for ch in '<>:"|?*'):
+        return None
+    return cleaned
+
+
+def local_mkdir(parent_path, folder_name):
+    if not parent_path or str(parent_path).strip().upper() == "DRIVES":
+        return {"status": "error", "message": "Cannot create a folder in DRIVES root. Open a drive first."}
+    clean_name = validate_fs_name(folder_name)
+    if not clean_name:
+        return {"status": "error", "message": "Invalid folder name."}
+    parent_abs = os.path.abspath(os.path.expanduser(str(parent_path).strip()))
+    if not os.path.isdir(win_long_path(parent_abs)):
+        return {"status": "error", "message": f"Parent directory does not exist: {parent_abs}"}
+    new_dir = os.path.join(parent_abs, clean_name)
+    if os.path.exists(win_long_path(new_dir)):
+        return {"status": "error", "message": f"'{clean_name}' already exists."}
+    try:
+        os.makedirs(win_long_path(new_dir), exist_ok=False)
+        return {"status": "success", "path": new_dir, "name": clean_name}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+def local_rename(old_path, new_name):
+    if not old_path or str(old_path).strip().upper() == "DRIVES":
+        return {"status": "error", "message": "Invalid item path."}
+    clean_name = validate_fs_name(new_name)
+    if not clean_name:
+        return {"status": "error", "message": "Invalid new name."}
+    old_abs = os.path.abspath(os.path.expanduser(str(old_path).strip()))
+    if not os.path.exists(win_long_path(old_abs)):
+        return {"status": "error", "message": "Target item no longer exists."}
+    parent_dir = os.path.dirname(old_abs.rstrip('/\\'))
+    new_abs = os.path.join(parent_dir, clean_name)
+    if old_abs == new_abs:
+        return {"status": "success", "old_path": old_abs, "new_path": new_abs, "name": clean_name}
+    if os.path.normcase(old_abs) != os.path.normcase(new_abs) and os.path.exists(win_long_path(new_abs)):
+        return {"status": "error", "message": f"'{clean_name}' already exists in this folder."}
+    try:
+        os.rename(win_long_path(old_abs), win_long_path(new_abs))
+        return {"status": "success", "old_path": old_abs, "new_path": new_abs, "name": clean_name}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
 
 
 import stat as stat_module
@@ -1452,7 +1543,7 @@ def handle_push_manifest_processed(msg):
     Process the client's response after pre-allocating files for a PUSH transfer,
     populate server chunk tracking tables, and spawn the server-side chunk producer thread.
     """
-    global push_transfer_active, push_work_queue
+    global push_transfer_active, push_work_queue, push_retry_queue
     token = msg.get("session_token")
     if not token or token not in active_sessions:
         return
@@ -1591,6 +1682,7 @@ def handle_push_manifest_processed(msg):
     with push_transfer_lock:
         push_transfer_active = True
         push_work_queue = queue.Queue(maxsize=20)
+        push_retry_queue = queue.Queue()
         threading.Thread(
             target=process_and_compress_push_chunks,
             args=(local_mapping, manifest, push_work_queue, missing_map, client_has_zstd),
@@ -1607,7 +1699,7 @@ def handle_push_manifest_processed(msg):
 
 def handle_push_worker_stream(conn, worker_session_token):
     """Stream compressed chunks from server's push_work_queue with parallel per-worker compression & O(1) DB updates."""
-    global push_transfer_active, push_work_queue
+    global push_transfer_active, push_work_queue, push_retry_queue
     try:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
@@ -1620,13 +1712,25 @@ def handle_push_worker_stream(conn, worker_session_token):
         while server_running and push_transfer_active:
             if push_work_queue is None:
                 break
-            try:
-                chunk = push_work_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
+            from_retry = False
+            chunk = None
+            if push_retry_queue is not None:
+                try:
+                    chunk = push_retry_queue.get_nowait()
+                    from_retry = True
+                except queue.Empty:
+                    chunk = None
+            if chunk is None:
+                try:
+                    chunk = push_work_queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
 
             if chunk is None:
-                push_work_queue.task_done()
+                if from_retry and push_retry_queue is not None:
+                    push_retry_queue.task_done()
+                else:
+                    push_work_queue.task_done()
                 try:
                     conn.sendall(struct.pack('!II', 0, 0))
                 except Exception:
@@ -1639,7 +1743,10 @@ def handle_push_worker_stream(conn, worker_session_token):
                     or chunk.get("server_file_id") in cancelled_file_ids
                 )
             if is_file_cancelled:
-                push_work_queue.task_done()
+                if from_retry and push_retry_queue is not None:
+                    push_retry_queue.task_done()
+                else:
+                    push_work_queue.task_done()
                 continue
 
             comp_mode = chunk.get("comp", "zlib")
@@ -1666,15 +1773,18 @@ def handle_push_worker_stream(conn, worker_session_token):
                 ack_msg = None
 
             if not ack_msg or not isinstance(ack_msg, dict):
-                # Re-queue the unacknowledged chunk so a surviving worker thread delivers it!
-                if push_transfer_active and push_work_queue is not None:
-                    try:
-                        push_work_queue.put_nowait(chunk)
-                    except Exception:
-                        pass
-                push_work_queue.task_done()
+                # Re-queue into unbounded push_retry_queue so a full queue NEVER drops a chunk
+                if push_transfer_active and push_retry_queue is not None:
+                    push_retry_queue.put(chunk)
+                if from_retry and push_retry_queue is not None:
+                    push_retry_queue.task_done()
+                else:
+                    push_work_queue.task_done()
                 break
-            push_work_queue.task_done()
+            if from_retry and push_retry_queue is not None:
+                push_retry_queue.task_done()
+            else:
+                push_work_queue.task_done()
             if ack_msg.get("skipped_cancelled"):
                 continue
 
@@ -1783,6 +1893,7 @@ def discovery_listener_loop():
                         "udp_port": addr[1],
                         "invite_port": int(msg.get("invite_port") or DEFAULT_CLIENT_INVITE_PORT),
                         "requires_password": bool(msg.get("requires_password", False)),
+                        "auth_nonce": msg.get("auth_nonce", ""),
                         "waiting": bool(msg.get("waiting", True)),
                         "last_seen": time.time()
                     }
@@ -2276,7 +2387,7 @@ def spawn_server_outbound_workers(session_token, mode="pull"):
 
 def run_server_control_reader(conn, addr_ip):
     """Persistent reader loop for global_control_socket (resilient to malformed JSON lines)."""
-    global global_control_socket, connected_client_info, last_dir_result, current_active_token, pending_conflict_data
+    global global_control_socket, connected_client_info, last_dir_result, last_fs_op_result, current_active_token, pending_conflict_data
     buffer = bytearray()
     while server_running:
         try:
@@ -2300,6 +2411,9 @@ def run_server_control_reader(conn, addr_ip):
                 if m_act == "dir_result":
                     last_dir_result = msg
                     dir_result_event.set()
+                elif m_act == "fs_op_result":
+                    last_fs_op_result = msg
+                    fs_op_result_event.set()
                 elif m_act == "init_transfer":
                     def _handle_ctrl_pull_init(m_payload):
                         resp_dict = process_pull_manifest_dict(m_payload, addr_ip)
@@ -2388,7 +2502,8 @@ def invite_waiting_client(client_ip, invite_port=DEFAULT_CLIENT_INVITE_PORT, udp
                     "status": "success",
                     "server_hostname": LOCAL_HOSTNAME,
                     "server_os": LOCAL_OS,
-                    "server_ip": srv_ip
+                    "server_ip": srv_ip,
+                    "client_ip": client_ip
                 }
                 s.sendall((json.dumps(auth_ack) + "\n").encode('utf-8'))
                 threading.Thread(target=run_server_control_reader, args=(s, client_ip), daemon=True).start()
@@ -2415,6 +2530,13 @@ def invite_waiting_client(client_ip, invite_port=DEFAULT_CLIENT_INVITE_PORT, udp
     if udp_sent:
         return "udp_sent", "UDP invitation sent."
     return "unreachable", f"Could not reach waiting client at {client_ip}:{invite_port}"
+
+def calc_safe_percent(received_chunks, total_chunks, status):
+    if total_chunks > 0:
+        if received_chunks >= total_chunks:
+            return 100.0
+        return min(99.9, round((received_chunks / total_chunks) * 100.0, 1))
+    return 100.0 if status == 'completed' else 0.0
 
 # ==============================================================================
 # FLASK WEB UI & REST API
@@ -2519,6 +2641,7 @@ def api_connect_client():
     provided_hash = data.get("password_hash")
     udp_port = None
     requires_password = False
+    auth_nonce = ""
 
     if client_id:
         with waiting_clients_lock:
@@ -2664,6 +2787,54 @@ def browse_remote():
     return jsonify({"status": "error", "message": "Timeout waiting for remote device response."})
 
 
+@app.route('/api/fs/mkdir', methods=['POST'])
+def api_fs_mkdir():
+    global last_fs_op_result
+    data = request.json or {}
+    target = (data.get("target") or "local").lower()
+    parent_path = (data.get("parent_path") or "").strip()
+    folder_name = (data.get("name") or "").strip()
+
+    if target == "local":
+        return jsonify(local_mkdir(parent_path, folder_name))
+
+    if not is_client_connected() or global_control_socket is None:
+        return jsonify({"status": "error", "message": "Remote client offline."})
+
+    fs_op_result_event.clear()
+    last_fs_op_result = None
+    if not send_control_command({"action": "fs_mkdir", "parent_path": parent_path, "name": folder_name}):
+        return jsonify({"status": "error", "message": "Lost control connection to client."})
+
+    if fs_op_result_event.wait(timeout=5.0) and last_fs_op_result is not None:
+        return jsonify(last_fs_op_result)
+    return jsonify({"status": "error", "message": "Timeout waiting for remote device response."})
+
+
+@app.route('/api/fs/rename', methods=['POST'])
+def api_fs_rename():
+    global last_fs_op_result
+    data = request.json or {}
+    target = (data.get("target") or "local").lower()
+    old_path = (data.get("old_path") or "").strip()
+    new_name = (data.get("new_name") or "").strip()
+
+    if target == "local":
+        return jsonify(local_rename(old_path, new_name))
+
+    if not is_client_connected() or global_control_socket is None:
+        return jsonify({"status": "error", "message": "Remote client offline."})
+
+    fs_op_result_event.clear()
+    last_fs_op_result = None
+    if not send_control_command({"action": "fs_rename", "old_path": old_path, "new_name": new_name}):
+        return jsonify({"status": "error", "message": "Lost control connection to client."})
+
+    if fs_op_result_event.wait(timeout=5.0) and last_fs_op_result is not None:
+        return jsonify(last_fs_op_result)
+    return jsonify({"status": "error", "message": "Timeout waiting for remote device response."})
+
+
 @app.route('/api/sessions', methods=['GET'])
 def api_get_sessions():
     """Return all transfer sessions stored in transfer_history.db with Direction, Server & Client identification."""
@@ -2686,7 +2857,7 @@ def api_get_sessions():
         total_c = r[19] or 0
         recv_c = r[20] or 0
         status = r[21] or 'idle'
-        pct = round((recv_c / total_c * 100), 1) if total_c > 0 else (100.0 if status == 'completed' else 0.0)
+        pct = calc_safe_percent(recv_c, total_c, status)
         try:
             src_paths = json.loads(r[10] or '[]')
         except Exception:
@@ -2807,7 +2978,7 @@ def api_get_session_detail(session_token):
     total_c = r[19] or 0
     recv_c = r[20] or 0
     status = r[21] or 'idle'
-    pct = round((recv_c / total_c * 100), 1) if total_c > 0 else (100.0 if status == 'completed' else 0.0)
+    pct = calc_safe_percent(recv_c, total_c, status)
     try:
         src_paths = json.loads(r[10] or '[]')
     except Exception:
@@ -3108,7 +3279,7 @@ def get_progress():
                 cursor = db_conn.execute("SELECT COUNT(*) FROM files WHERE pre_existed=0")
             rollback_eligible_count = cursor.fetchone()[0] or 0
 
-        percent = (received_chunks / total_chunks * 100) if total_chunks > 0 else (100.0 if state == 'completed' else 0.0)
+        percent = calc_safe_percent(received_chunks, total_chunks, state)
         can_resume = (state in ('paused', 'interrupted')) and (pending_chunks > 0)
         can_cancel = (state in ('active', 'paused', 'interrupted')) and (pending_chunks > 0)
         can_rollback = rollback_eligible_count > 0 and state in ('active', 'paused', 'interrupted', 'completed')
@@ -3418,7 +3589,8 @@ def handle_client(conn, addr):
                 "status": "success",
                 "server_hostname": LOCAL_HOSTNAME,
                 "server_os": LOCAL_OS,
-                "server_ip": routed_srv_ip
+                "server_ip": routed_srv_ip,
+                "client_ip": addr[0]
             }
             conn.sendall((json.dumps(auth_ack) + "\n").encode('utf-8'))
             run_server_control_reader(conn, addr[0])
@@ -3428,7 +3600,7 @@ def handle_client(conn, addr):
         if action == "worker_auth":
             tok = payload.get("session_token")
             if tok in active_sessions:
-                conn.settimeout(30.0)
+                conn.settimeout(60.0)
                 conn.sendall(b"success\n")
                 handle_worker_stream(conn, tok)
             return
@@ -3437,7 +3609,7 @@ def handle_client(conn, addr):
         if action == "push_worker_auth":
             tok = payload.get("session_token")
             if tok in active_sessions:
-                conn.settimeout(30.0)
+                conn.settimeout(60.0)
                 conn.sendall(b"success\n")
                 handle_push_worker_stream(conn, tok)
             return
@@ -3977,35 +4149,6 @@ Get-NetFirewallRule -Action Block -Enabled True -Direction Inbound | Where-Objec
 }} | Disable-NetFirewallRule
 Get-NetFirewallApplicationFilter | Where-Object {{ $_.Program -match 'python' }} | Get-NetFirewallRule | Where-Object {{
     ($_.Action -eq 'Block') -and ($_.Enabled -eq 'True')
-}} | Disable-NetFirewallRule
-Remove-NetFirewallRule -DisplayName "{rule_name}"
-New-NetFirewallRule -DisplayName "{rule_name}" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {PORT}-8098 -Profile Any -EdgeTraversalPolicy Allow | Out-Null
-New-NetFirewallRule -DisplayName "{rule_name}" -Direction Inbound -Action Allow -Protocol UDP -LocalPort {PORT}-8098 -Profile Any -EdgeTraversalPolicy Allow | Out-Null
-New-NetFirewallRule -DisplayName "{rule_name}" -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any | Out-Null
-New-NetFirewallRule -DisplayName "{rule_name}" -Direction Inbound -Action Allow -Program "{py_exe}" -Profile Any -EdgeTraversalPolicy Allow | Out-Null
-"""
-        try:
-            chk = _run_powershell_script_clean(snap_ps, elevate_if_needed=False)
-            out_lines = (chk.stdout or "").splitlines() if hasattr(chk, "stdout") else []
-            _os_security_snapshot["rule_pre_existed"] = ("RULE_EXISTS" in out_lines)
-            pub_ifaces = [l.split("PUB_IFACE:", 1)[1].strip() for l in out_lines if l.startswith("PUB_IFACE:")]
-            blk_rules = [l.split("BLK_RULE:", 1)[1].strip() for l in out_lines if l.startswith("BLK_RULE:")]
-            _os_security_snapshot["public_interface_aliases"] = pub_ifaces
-            _os_security_snapshot["disabled_block_rule_names"] = blk_rules
-        except Exception:
-            pub_ifaces = []
-            blk_rules = []
-
-        print("[*] Configuring temporary Windows Firewall session rules (TCP/UDP 8080-8098 + Ping across All Profiles)...")
-
-        apply_ps = f"""
-$ErrorActionPreference = 'SilentlyContinue'
-Get-NetConnectionProfile | Where-Object {{ $_.NetworkCategory -eq 'Public' }} | Set-NetConnectionProfile -NetworkCategory Private
-Get-NetFirewallRule -Action Block -Enabled True -Direction Inbound | Where-Object {{
-    $_.DisplayName -match 'python' -or$_.Name -match 'python'
-}} | Disable-NetFirewallRule
-Get-NetFirewallApplicationFilter | Where-Object {{ $_.Program -match 'python' }} | Get-NetFirewallRule | Where-Object {{
-    $_.Action -eq 'Block' -and$_.Enabled -eq 'True'
 }} | Disable-NetFirewallRule
 Remove-NetFirewallRule -DisplayName "{rule_name}"
 New-NetFirewallRule -DisplayName "{rule_name}" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {PORT}-8098 -Profile Any -EdgeTraversalPolicy Allow | Out-Null
